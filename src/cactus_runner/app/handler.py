@@ -1,6 +1,7 @@
 import http
 import logging
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email import message, policy
@@ -14,15 +15,20 @@ from cactus_schema.runner import (
     ClientInteraction,
     ClientInteractionType,
     InitResponseBody,
+    ManualAction,
+    ManualActionLog,
     ProceedResponse,
     RequestData,
     RequestEntry,
     RequestList,
     RunRequest,
     StartResponseBody,
+    TestDefinition,
 )
-from cactus_test_definitions import CSIPAusVersion
-from cactus_test_definitions.client import Action, TestProcedure
+from cactus_test_definitions import CSIPAusVersion, TestProcedureDefinitionError, UnparseableVariableExpressionError
+from cactus_test_definitions.client import ACTION_PARAMETER_SCHEMA, Action, TestProcedure
+from cactus_test_definitions.client.actions import validate_action_parameters
+from cactus_test_definitions.parameters import ParameterType
 from envoy.server.api.depends.lfdi_auth import LFDIAuthDepends
 from envoy.server.crud.common import convert_lfdi_to_sfdi
 
@@ -120,8 +126,7 @@ async def attempt_start_for_state(runner_state: RunnerState, provider: BackendPr
             )
 
     # We cannot start another test procedure if one is already running.
-    # Check started_at since all listeners may have been removed after test completion
-    if active_test_procedure.started_at is not None:
+    if active_test_procedure.is_started():
         return StartResult(
             False,
             http.HTTPStatus.CONFLICT,
@@ -140,8 +145,9 @@ async def attempt_start_for_state(runner_state: RunnerState, provider: BackendPr
     if active_test_procedure.definition.preconditions:
         await attempt_apply_actions(active_test_procedure.definition.preconditions.actions, runner_state, backend)
 
-    # Activate the first listener
-    await action.action_enable_steps(active_test_procedure, {"steps": [active_test_procedure.listeners[0].step]})
+    # Activate the first listener (sandbox definitions may have no steps at all)
+    if active_test_procedure.listeners:
+        await action.action_enable_steps(active_test_procedure, {"steps": [active_test_procedure.listeners[0].step]})
 
     logger.info(
         f"Test Procedure '{active_test_procedure.name}' started.",
@@ -202,6 +208,7 @@ async def setup_test_procedure_from_request(
     return ActiveTestProcedure(
         name=run_request.test_definition.test_procedure_id,
         definition=definition,
+        yaml_definition=run_request.test_definition.yaml_definition,
         csip_aus_version=CSIPAusVersion(run_request.run_group.csip_aus_version),
         initialised_at=datetime.now(tz=UTC),
         started_at=None,  # Test hasn't started yet
@@ -322,9 +329,8 @@ async def initialise_handler(request: web.Request) -> web.Response:  # noqa: C90
     # Reset backend state
     # This must happen before the aggregator is registered or any test preconditions applied
     provider = request.app[APPKEY_BACKEND_PROVIDER]
-    backend_no_context = await provider.create_backend(context=None)
     logger.debug("Resetting backend state")
-    await backend_no_context.reset_state()
+    await provider.reset_state()
 
     # Get the certificate of the aggregator to register
     aggregator_certificate = run_request.run_group.test_certificates.aggregator
@@ -368,7 +374,7 @@ async def initialise_handler(request: web.Request) -> web.Response:  # noqa: C90
         )
 
     # Now install the certificate we intend to use
-    client_aggregator_id = await backend_no_context.register_aggregator(
+    client_aggregator_id = await provider.register_aggregator(
         lfdi=aggregator_lfdi, subscription_domain=subscription_domain
     )
     if aggregator_lfdi is None:
@@ -583,8 +589,7 @@ async def next_test_handler(request: web.Request) -> web.Response:
 
     # Do a partial clear of the DB for the next test (preserves aggregator/certs)
     provider = request.app[APPKEY_BACKEND_PROVIDER]
-    backend = await provider.create_backend(context=None)
-    await backend.reset_playlist_state()
+    await provider.reset_playlist_state()
 
     try:
         is_started = await initialize_next_test(
@@ -622,8 +627,7 @@ async def health_handler(request: web.Request) -> web.Response:
         aiohttp.web.Response: No response body - Either a HTTP 200 on success or 503 on failure.
     """
     provider = request.app[APPKEY_BACKEND_PROVIDER]
-    backend = await provider.create_backend(context=None)
-    if await backend.is_healthy():
+    if await provider.is_healthy():
         return web.Response(status=http.HTTPStatus.OK)
     else:
         return web.Response(status=http.HTTPStatus.SERVICE_UNAVAILABLE)
@@ -1005,6 +1009,94 @@ async def proceed_handler(request: web.Request) -> web.Response:
 
     body = ProceedResponse(handled=bool(trigger_handled)).to_json()
     return web.Response(status=http.HTTPStatus.OK, content_type="application/json", text=body)
+
+
+async def test_definition_handler(request: web.Request) -> web.Response:
+    """Returns the definition of the active test procedure, exactly as it was supplied at initialise/next-test.
+
+    GET /test_definition
+
+    Returns:
+        aiohttp.web.Response: 200 with a JSON TestDefinition body or
+        400 (Bad Request) if there is no active test procedure
+    """
+    active_test_procedure = request.app[APPKEY_RUNNER_STATE].active_test_procedure
+    if active_test_procedure is None:
+        return web.Response(status=http.HTTPStatus.BAD_REQUEST, text="No active test procedure.")
+
+    body = TestDefinition(
+        test_procedure_id=active_test_procedure.name, yaml_definition=active_test_procedure.yaml_definition
+    ).to_json()
+    return web.Response(status=http.HTTPStatus.OK, content_type="application/json", text=body)
+
+
+async def manual_action_handler(request: web.Request) -> web.Response:
+    """Applies a single action to the active test procedure, independent of the test procedure's steps.
+
+    POST /manual_action
+
+    Like 'proceed', this is a manual intervention (not a request sent by the client device) so client interactions
+    and request history aren't updated. The action is validated against the test definition's action schema and then
+    applied. Every action that is applied (successfully or not) is recorded in the manual_action_history.
+
+    Returns:
+        aiohttp.web.Response: A text/plain message with HTTP status of
+        200 (OK) if the action was applied or
+        400 (Bad Request) if there is no active test procedure or the action is invalid or
+        410 (Gone) if the active test procedure has finished or
+        409 (Conflict) if the action was valid but failed when applied (eg: creating a control before the client has
+        registered an EndDevice)
+    """
+    runner_state: RunnerState = request.app[APPKEY_RUNNER_STATE]
+    active_test_procedure = runner_state.active_test_procedure
+    provider: BackendProvider = request.app[APPKEY_BACKEND_PROVIDER]
+
+    if active_test_procedure is None:
+        msg = "Manual action ignored. No active test procedure."
+        logger.error(msg)
+        return web.Response(status=http.HTTPStatus.BAD_REQUEST, text=msg)
+
+    if active_test_procedure.is_finished():
+        msg = "Manual action ignored. Test procedure has been finalised."
+        logger.error(msg)
+        return web.Response(status=http.HTTPStatus.GONE, text=msg)
+
+    try:
+        manual_action = ManualAction.from_json(await request.text())
+        if isinstance(manual_action, list):
+            raise ValueError("Expected a single ManualAction, not a list.")
+    except Exception as exc:
+        return web.Response(status=http.HTTPStatus.BAD_REQUEST, text=f"Unable to parse body as ManualAction: {exc}")
+
+    # Action.__post_init__ replaces variable expressions in place - copy so the logged ManualAction stays serialisable
+    try:
+        to_apply = Action(type=manual_action.action_id, parameters=deepcopy(manual_action.parameters))
+        parameter_schema = ACTION_PARAMETER_SCHEMA.get(to_apply.type, {})
+        for name, value in to_apply.parameters.items():
+            # JSON has no datetime type - DateTime params will arrive as ISO 8601 strings
+            if name in parameter_schema and parameter_schema[name].expected_type == ParameterType.DateTime:
+                if isinstance(value, str):
+                    parsed = datetime.fromisoformat(value)
+                    if parsed.tzinfo is None:
+                        raise ValueError(f"Parameter {name} must be a timezone aware datetime. Got '{value}'.")
+                    to_apply.parameters[name] = parsed
+        validate_action_parameters(active_test_procedure.name, "ManualAction", to_apply)
+    except (TestProcedureDefinitionError, UnparseableVariableExpressionError, ValueError) as exc:
+        return web.Response(status=http.HTTPStatus.BAD_REQUEST, text=f"Invalid manual action: {exc}")
+
+    log = ManualActionLog(action=manual_action, executed_at=datetime.now(UTC), error=None)
+    backend = await provider.create_backend(generate_plugin_context(active_test_procedure))
+    try:
+        await action.apply_action(to_apply, runner_state, backend)
+    except action.FailedActionError as exc:
+        log.error = str(exc)
+    active_test_procedure.manual_action_history.append(log)
+
+    if log.error is not None:
+        logger.error(f"Manual action {manual_action.action_id} failed: {log.error}")
+        return web.Response(status=http.HTTPStatus.CONFLICT, text=log.error)
+
+    return web.Response(status=http.HTTPStatus.OK, text=f"Manual action {manual_action.action_id} applied.")
 
 
 async def csipaus_wellknown_handler(request: web.Request) -> web.Response:

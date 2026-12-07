@@ -3,11 +3,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self, overload
 
 from cactus_schema.runner import (
     ClientInteraction,
     ClientInteractionType,
+    ManualActionLog,
     RequestEntry,
     StepStatus,
     WarningEntry,
@@ -141,6 +142,7 @@ class WellKnownEntry:
 class ActiveTestProcedure:
     name: str
     definition: TestProcedure
+    yaml_definition: str  # The raw YAML that definition was parsed from
     csip_aus_version: CSIPAusVersion  # What CSIP aus version did is this run communicating with?
     initialised_at: datetime  # When did the test initialise - timezone aware
     started_at: datetime | None  # When did the test start (None if it hasn't started yet) - timezone aware
@@ -168,6 +170,7 @@ class ActiveTestProcedure:
     proxy_route_overrides: list[ProxyRouteOverride] = field(default_factory=list)
     forced_response_status_overrides: list[ForcedResponseStatusOverride] = field(default_factory=list)
     warnings: dict[str, WarningEntry] = field(default_factory=dict)
+    manual_action_history: list[ManualActionLog] = field(default_factory=list)  # Out-of-band actions (eg: from UI)
     well_known_entries: list[WellKnownEntry] = field(default_factory=list)
 
     def is_finished(self) -> bool:
@@ -176,8 +179,8 @@ class ActiveTestProcedure:
         return self.finished_zip_path is not None
 
     def is_started(self) -> bool:
-        """True if any listener has been enabled"""
-        return any([True for listener in self.listeners if listener.enabled_time is not None])
+        """True if the test procedure has been started (listeners can't be used - there may be none)"""
+        return self.started_at is not None
 
 
 @dataclass
@@ -249,11 +252,11 @@ class CheckResult:
 
 @dataclass(frozen=True)
 class ReadingType(JSONWizard):
-    site_reading_type_id: int
-    aggregator_id: int
-    site_id: int
+    site_reading_type_id: str
+    aggregator_id: str | None
+    site_id: str
     mrid: str
-    group_id: int
+    group_id: str
     group_mrid: str
 
     uom: UomType
@@ -280,11 +283,11 @@ class ReadingType(JSONWizard):
     def from_site_reading_type(cls, srt: SiteReadingType) -> Self:
         """Converts a sqlalchemy SiteReadingType (from envoy) to a serialisable ReadingType"""
         return cls(
-            site_reading_type_id=srt.site_reading_type_id,
-            aggregator_id=srt.aggregator_id,
-            site_id=srt.site_id,
+            site_reading_type_id=str(srt.site_reading_type_id),
+            aggregator_id=str(srt.aggregator_id),
+            site_id=str(srt.site_id),
             mrid=srt.mrid,
-            group_id=srt.group_id,
+            group_id=str(srt.group_id),
             group_mrid=srt.group_mrid,
             uom=srt.uom,
             data_qualifier=srt.data_qualifier,
@@ -333,7 +336,7 @@ class ReadingType(JSONWizard):
 
 @dataclass
 class PackedReadings(JSONWizard):
-    reading_type: ReadingType
+    reading_type: dtos.SiteReadingTypeFinalReport
     readings_as_json: str | None
     reading_counts: int
 
@@ -456,8 +459,8 @@ class SiteDERRating(JSONWizard):
 
 @dataclass(frozen=True)
 class SiteDERSetting(JSONWizard):
-    site_der_setting_id: int
-    site_id: int
+    site_der_setting_id: str
+    site_id: str
     created_time: datetime
     changed_time: datetime
     modes_enabled: DERControlType | None
@@ -517,8 +520,8 @@ class SiteDERSetting(JSONWizard):
             return None
 
         return cls(
-            site_der_setting_id=setting.site_der_setting_id,
-            site_id=setting.site_id,
+            site_der_setting_id=str(setting.site_der_setting_id),
+            site_id=str(setting.site_id),
             created_time=setting.created_time,
             changed_time=setting.changed_time,
             modes_enabled=setting.modes_enabled,
@@ -576,8 +579,8 @@ class SiteDERSetting(JSONWizard):
 
 @dataclass(frozen=True)
 class SiteDERAvailability(JSONWizard):
-    site_der_availability_id: int
-    site_id: int
+    site_der_availability_id: str
+    site_id: str
     created_time: datetime
     changed_time: datetime
     availability_duration_sec: int | None
@@ -594,8 +597,8 @@ class SiteDERAvailability(JSONWizard):
         if availability is None:
             return None
         return cls(
-            site_der_availability_id=availability.site_der_availability_id,
-            site_id=availability.site_id,
+            site_der_availability_id=str(availability.site_der_availability_id),
+            site_id=str(availability.site_id),
             created_time=availability.created_time,
             changed_time=availability.changed_time,
             availability_duration_sec=availability.availability_duration_sec,
@@ -611,8 +614,8 @@ class SiteDERAvailability(JSONWizard):
 
 @dataclass(frozen=True)
 class SiteDERStatus(JSONWizard):
-    site_der_status_id: int
-    site_id: int
+    site_der_status_id: str
+    site_id: str
     created_time: datetime
     changed_time: datetime
     alarm_status: AlarmStatusType | None
@@ -645,7 +648,7 @@ class SiteDER(JSONWizard):
     """The virtual DER for a site. Envoy has now dropped the site_der table
     and we should probably update this, but for now keeps reporting, orchestrator and ui interfaces the same"""
 
-    site_id: int
+    site_id: str
     created_time: datetime
     changed_time: datetime
     site_der_rating: SiteDERRating | None
@@ -663,7 +666,7 @@ class SiteDER(JSONWizard):
         # The DER has no row of its own anymore - its "changed time" is the most recent change across its sub-resources
         changed_times = [d.changed_time for d in (rating, setting, availability, status) if d is not None]
         return cls(
-            site_id=site.site_id,
+            site_id=str(site.site_id),
             created_time=site.created_time,
             changed_time=max(changed_times) if changed_times else site.changed_time,
             site_der_rating=rating,
@@ -675,9 +678,9 @@ class SiteDER(JSONWizard):
 
 @dataclass(frozen=True)
 class Site(JSONWizard):
-    site_id: int
+    site_id: str
     nmi: str | None
-    aggregator_id: int
+    aggregator_id: str
     timezone_id: str
     created_time: datetime
     changed_time: datetime
@@ -700,9 +703,9 @@ class Site(JSONWizard):
         site_ders = [SiteDER.from_site(site)] if any(sub is not None for sub in der_sub_resources) else []
 
         return cls(
-            site_id=site.site_id,
+            site_id=str(site.site_id),
             nmi=site.nmi,
-            aggregator_id=site.aggregator_id,
+            aggregator_id=str(site.aggregator_id),
             timezone_id=site.timezone_id,
             created_time=site.created_time,
             changed_time=site.changed_time,
@@ -717,10 +720,18 @@ class Site(JSONWizard):
 
 @dataclass
 class ReportingData:
+    @overload
+    @staticmethod
+    def v(version: Literal[1]) -> "type[ReportingData_v1]": ...
+
+    @overload
+    @staticmethod
+    def v(version: int) -> "type[ReportingData_Base]": ...
+
     @staticmethod
     def v(version: int) -> "type[ReportingData_Base]":
         if version == 1:
-            return ReportingData_v1  # type: ignore[return-value]
+            return ReportingData_v1
         raise ValueError(f"Unknown version of ReportingData ({version}).")
 
     @staticmethod
@@ -769,15 +780,10 @@ class ReportingData_v1(ReportingData_Base):  # noqa: N801
     ```
     """
 
-    # The extensive use of type: ignore is required due to a suspected
-    # bug in mypy where it incorrectly thinks the version attribute in
-    # the parent class ReportingData_Base is being assigned a default value
-    # when it is just being set to init=False. This conflicts with the
-    # attributes below which don't set any defaults
     created_at: datetime
     runner_state: RunnerState
     check_results: dict[str, CheckResult]
     readings: list[PackedReadings]
-    sites: list[Site]
+    sites: list[dtos.SiteFinalReport]
     timeline: Timeline | None
     warnings: list[WarningEntry] = field(default_factory=list)
