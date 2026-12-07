@@ -7,7 +7,7 @@ import tempfile
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import pandas as pd
 from cactus_schema.runner.schema import RequestEntry, WarningEntry
@@ -29,17 +29,15 @@ from cactus_runner.app.warning import append_warnings
 from cactus_runner.models import (
     CheckResult,
     PackedReadings,
-    ReadingType,
     ReportingData,
     RunnerState,
-    Site,
 )
 from cactus_runner.plugin import dtos
 from cactus_runner.plugin.backends.common import RunnerBackend
 
 # Cactus runner supports returning different versions of the reporting data
 # Define the currently preferred reporting data version
-CURRENT_REPORTING_DATA_VERSION: int = 1
+CURRENT_REPORTING_DATA_VERSION: Literal[1] = 1
 
 GENERATION_ERRORS_FILE_NAME = "generation-errors.txt"
 
@@ -98,6 +96,7 @@ def write_zip_to_file(
     filename_infix: str = "",
     reporting_data_filename_prefix: str | None = "ReportingData",
     warnings: list[WarningEntry] | None = None,
+    yaml_definition: str | None = None,
 ) -> None:
     """Writes the zipped test procedure artifacts to output_path."""
 
@@ -117,6 +116,12 @@ def write_zip_to_file(
             file_path = archive_dir / f"{reporting_data_filename_prefix}{filename_infix}.json"
             with open(file_path, "w") as f:
                 f.write(json_reporting_data)
+
+        # The test procedure definition exactly as it was supplied to the runner
+        if yaml_definition is not None:
+            file_path = archive_dir / f"TestProcedureDefinition{filename_infix}.yaml"
+            with open(file_path, "w") as f:
+                f.write(yaml_definition)
 
         # Create human-readable warnings printout (omitted if no warnings)
         if warnings:
@@ -200,12 +205,12 @@ def safely_write_error_zip(errors: list[str]) -> Path:
 async def generate_json_reporting_data(
     runner_state: RunnerState,
     check_results: dict[str, CheckResult],
-    readings: dict[ReadingType | dtos.SiteReadingTypeFinalReport, pd.DataFrame],
-    reading_counts: dict[ReadingType | dtos.SiteReadingTypeFinalReport, int],
-    sites: list[Site | dtos.SiteFinalReport],
+    readings: dict[dtos.SiteReadingTypeFinalReport, pd.DataFrame],
+    reading_counts: dict[dtos.SiteReadingTypeFinalReport, int],
+    sites: list[dtos.SiteFinalReport],
     timeline: timeline.Timeline | None,
     errors: list[str],
-    version: int = 1,
+    version: Literal[1] = 1,
     warnings: list[WarningEntry] | None = None,
 ) -> str | None:
     created_at = datetime.now(UTC)
@@ -220,13 +225,13 @@ async def generate_json_reporting_data(
         ]
 
         reporting_data = ReportingData.v(version)(
-            created_at=created_at,  # ty:ignore[unknown-argument]
-            runner_state=runner_state,  # ty:ignore[unknown-argument]
-            check_results=check_results,  # ty:ignore[unknown-argument]
-            readings=packed_readings,  # ty:ignore[unknown-argument]
-            sites=sites,  # ty:ignore[unknown-argument]
-            timeline=timeline,  # ty:ignore[unknown-argument]
-            warnings=warnings if warnings is not None else [],  # ty:ignore[unknown-argument]
+            created_at=created_at,
+            runner_state=runner_state,
+            check_results=check_results,
+            readings=packed_readings,
+            sites=sites,
+            timeline=timeline,
+            warnings=warnings if warnings is not None else [],
         )
         json_reporting_data = reporting_data.to_json()
     except Exception as exc:
@@ -375,6 +380,7 @@ async def finish_active_test(runner_state: RunnerState, backend: RunnerBackend) 
         reporting_data_filename_prefix=reporting_data_filename_prefix,
         errors=errors,
         warnings=list(active_test_procedure.warnings.values()),
+        yaml_definition=active_test_procedure.yaml_definition,
     )
     active_test_procedure.finished_zip_path = zip_path
     active_test_procedure.finished_at = now

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import NamedTuple
 
 from dataclass_wizard import JSONWizard
 from envoy_schema.server.schema.sep2.der import (
@@ -18,6 +19,7 @@ from envoy_schema.server.schema.sep2.der import (
 )
 
 __all__ = [
+    "DERSettingLimit",
     "SiteDERSetting",
     "SiteDERStatus",
     "SiteDERRating",
@@ -27,6 +29,21 @@ __all__ = [
     "SiteDERAvailabilityFinalReport",
     "SiteDERFinalReport",
 ]
+
+
+class DERSettingLimit(NamedTuple):
+    watts: Decimal
+    source: str  # The DERSettings field the value came from, eg setMaxChargeRateW
+
+
+def _to_watts(value: int | None, pow10_multiplier: int | None) -> Decimal | None:
+    return None if value is None else Decimal(value).scaleb(pow10_multiplier or 0)
+
+
+def _to_nonzero_watts(value: int | None, pow10_multiplier: int | None) -> Decimal | None:
+    """As per _to_watts but a zero value is treated as missing (None)"""
+    watts = _to_watts(value, pow10_multiplier)
+    return None if watts is None or watts == 0 else watts
 
 
 @dataclass(slots=True, frozen=True)
@@ -58,6 +75,29 @@ class SiteDERSetting:
     # Storage extension
     min_wh_value: int | None
     vpp_modes_enabled: int | None
+
+    def set_max_w(self) -> Decimal | None:
+        return _to_watts(self.max_w_value, self.max_w_multiplier)
+
+    def max_import_w(self, der_rating: "SiteDERRating | None" = None) -> DERSettingLimit | None:
+        """The maxImportW named variable: DERSetting.setMaxChargeRateW, else DERCapability.rtgMaxChargeRateW, else
+        DERSetting.setMaxW. Zero values are treated as missing."""
+        set_max_charge_rate_w = _to_nonzero_watts(self.max_charge_rate_w_value, self.max_charge_rate_w_multiplier)
+        if set_max_charge_rate_w is not None:
+            return DERSettingLimit(set_max_charge_rate_w, "setMaxChargeRateW")
+        if der_rating is not None:
+            rtg_max_charge_rate_w = _to_nonzero_watts(
+                der_rating.max_charge_rate_w_value, der_rating.max_charge_rate_w_multiplier
+            )
+            if rtg_max_charge_rate_w is not None:
+                return DERSettingLimit(rtg_max_charge_rate_w, "rtgMaxChargeRateW")
+        set_max_w = _to_nonzero_watts(self.max_w_value, self.max_w_multiplier)
+        return DERSettingLimit(set_max_w, "setMaxW") if set_max_w is not None else None
+
+    def max_export_w(self) -> DERSettingLimit | None:
+        """The maxExportW named variable: DERSetting.setMaxW. A zero value is treated as missing."""
+        set_max_w = _to_nonzero_watts(self.max_w_value, self.max_w_multiplier)
+        return DERSettingLimit(set_max_w, "setMaxW") if set_max_w is not None else None
 
 
 @dataclass(slots=True, frozen=True)
@@ -109,10 +149,8 @@ class SiteDERRatingFinalReport(JSONWizard):
     convenience.
     """
 
-    # TODO: All ids here are currently integer type, to enable backward compatiblity for reporting.
-    # To fit in with different backends the ids should become string.
-    site_der_rating_id: int
-    site_id: int
+    site_der_rating_id: str
+    site_id: str
     created_time: datetime
     changed_time: datetime
     modes_supported: DERControlType | None
@@ -173,10 +211,8 @@ class SiteDERSettingFinalReport(JSONWizard):
     convenience.
     """
 
-    # TODO: All ids here are currently integer type, to enable backward compatiblity for reporting.
-    # To fit in with different backends the ids should become string.
-    site_der_setting_id: int
-    site_id: int
+    site_der_setting_id: str
+    site_id: str
     created_time: datetime
     changed_time: datetime
     modes_enabled: DERControlType | None
@@ -239,10 +275,8 @@ class SiteDERAvailabilityFinalReport(JSONWizard):
     convenience.
     """
 
-    # TODO: All ids here are currently integer type, to enable backward compatiblity for reporting.
-    # To fit in with different backends the ids should become string.
-    site_der_availability_id: int
-    site_id: int
+    site_der_availability_id: str
+    site_id: str
     created_time: datetime
     changed_time: datetime
     availability_duration_sec: int | None
@@ -263,10 +297,8 @@ class SiteDERStatusFinalReport(JSONWizard):
     convenience.
     """
 
-    # TODO: All ids here are currently integer type, to enable backward compatiblity for reporting.
-    # To fit in with different backends the ids should become string.
-    site_der_status_id: int
-    site_id: int
+    site_der_status_id: str
+    site_id: str
     created_time: datetime
     changed_time: datetime
     alarm_status: AlarmStatusType | None
@@ -296,9 +328,7 @@ class SiteDERFinalReport(JSONWizard):
     convenience.
     """
 
-    # TODO: All ids here are currently integer type, to enable backward compatiblity for reporting.
-    # To fit in with different backends the ids should become string.
-    site_id: int
+    site_id: str
     created_time: datetime
     changed_time: datetime
     site_der_rating: SiteDERRatingFinalReport | None
